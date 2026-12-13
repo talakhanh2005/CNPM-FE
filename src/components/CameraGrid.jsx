@@ -1,10 +1,18 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
+import { calculateCameraColumns, calculateCameraMaxWidth } from '../utils/cameraLayout';
 
-const ParticipantTile = ({ participant, speakerOn, speakerDeviceId }) => {
+const ParticipantTile = ({ participant, speakerOn, speakerDeviceId, showEmotion, compact }) => {
   const videoRef = useRef(null);
   const audioRef = useRef(null);
   const cameraVisible = Boolean(participant.stream) && participant.cameraOn !== false;
   const emotion = participant.emotion;
+  const roleLabel = participant.isLocal
+    ? 'ME'
+    : participant.role === 'teacher'
+      ? 'GV'
+      : participant.role === 'student'
+        ? 'HS'
+        : '';
 
   useEffect(() => {
     const video = videoRef.current;
@@ -26,7 +34,7 @@ const ParticipantTile = ({ participant, speakerOn, speakerDeviceId }) => {
   return (
     <div
       data-testid={participant.isLocal ? 'local-camera-tile' : `remote-camera-${participant.id}`}
-      className="relative min-h-[220px] overflow-hidden border-[3px] border-pure-black bg-surface-container shadow-[4px_4px_0px_#000000] flex flex-col"
+      className={`relative aspect-video shrink-0 overflow-hidden border-[3px] border-pure-black bg-surface-container shadow-[4px_4px_0px_#000000] flex flex-col ${compact ? 'w-full' : 'meeting-camera-tile'}`}
     >
       <video
         ref={videoRef}
@@ -46,8 +54,8 @@ const ParticipantTile = ({ participant, speakerOn, speakerDeviceId }) => {
 
       {/* When camera is off: Bauhaus abstract avatar */}
       {!cameraVisible && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center bg-surface-dim">
-          <div className="flex h-20 w-20 items-center justify-center border-[3px] border-pure-black bg-bright-yellow text-2xl font-headline font-bold text-pure-black shadow-[3px_3px_0px_#000000]">
+        <div className={`absolute inset-0 flex flex-col items-center justify-center bg-surface-dim ${participant.role === 'teacher' ? 'role-theme-teacher' : participant.role === 'student' ? 'role-theme-student' : ''}`}>
+          <div className="flex h-20 w-20 items-center justify-center border-[3px] border-pure-black bg-role-accent text-2xl font-headline font-bold text-role-contrast shadow-[3px_3px_0px_#000000]">
             {participant.initials || participant.name?.[0] || 'U'}
           </div>
           <span className="mt-2 text-label-sm font-bold text-on-surface-variant font-mono">
@@ -56,12 +64,12 @@ const ParticipantTile = ({ participant, speakerOn, speakerDeviceId }) => {
         </div>
       )}
 
-      {/* Top Left: Emotion Badge */}
-      <div className="absolute top-2 left-2 z-10 bg-surface/90 border-[2px] border-pure-black px-2.5 py-0.5 text-label-sm font-bold text-on-surface flex items-center gap-1 shadow-[2px_2px_0px_#000000]">
-        <span>
-          {emotion?.emotion || 'Chưa có dữ liệu'}
-        </span>
-      </div>
+      {/* Only show a realtime result after the backend has returned one. */}
+      {showEmotion && emotion?.emotion && (
+        <div className="absolute top-2 left-2 z-10 bg-surface/90 border-[2px] border-pure-black px-2.5 py-0.5 text-label-sm font-bold text-on-surface flex items-center gap-1 shadow-[2px_2px_0px_#000000]">
+          <span>{emotion.emotion}</span>
+        </div>
+      )}
 
       {/* Top Right: Mic & Cam Icons */}
       <div className="absolute top-2 right-2 z-10 flex gap-1">
@@ -82,7 +90,7 @@ const ParticipantTile = ({ participant, speakerOn, speakerDeviceId }) => {
           {participant.name} {participant.isLocal ? '(Bạn)' : ''}
         </span>
         <span className="text-label-sm text-on-surface-variant font-mono">
-          {participant.isLocal ? 'ME' : 'HS'}
+          {roleLabel}
         </span>
       </div>
     </div>
@@ -93,31 +101,75 @@ const MeetingCameraGrid = ({
   participants = [],
   speakerOn = true,
   speakerDeviceId = '',
+  showEmotion = true,
+  compact = false,
 }) => {
+  const gridRef = useRef(null);
   const count = participants.length;
-  const gridClass =
-    count <= 1
-      ? 'grid-cols-1'
-      : count <= 2
-        ? 'grid-cols-1 sm:grid-cols-2'
-        : count <= 4
-          ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-2'
-          : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3';
+  const columns = calculateCameraColumns(count);
+  useLayoutEffect(() => {
+    if (compact || !count || !gridRef.current) return undefined;
+    const grid = gridRef.current;
+    let previousHeight = 0;
+
+    // Height limits camera size; width changes during the panel animation are
+    // handled by CSS, without recalculating columns or wrapping between frames.
+    const updateLayout = (height) => {
+      if (height <= 0 || height === previousHeight) return;
+      previousHeight = height;
+      for (let columnCount = 1; columnCount <= columns; columnCount += 1) {
+        const maxWidth = calculateCameraMaxWidth(count, columnCount, height);
+        grid.style.setProperty(`--camera-max-width-${columnCount}`, `${maxWidth}px`);
+      }
+    };
+
+    updateLayout(grid.clientHeight);
+    if (typeof ResizeObserver === 'undefined') {
+      const updateOnWindowResize = () => updateLayout(grid.clientHeight);
+      window.addEventListener('resize', updateOnWindowResize);
+      return () => window.removeEventListener('resize', updateOnWindowResize);
+    }
+    const observer = new ResizeObserver(([entry]) => updateLayout(Math.floor(entry.contentRect.height)));
+    observer.observe(grid);
+    return () => observer.disconnect();
+  }, [compact, count, columns]);
+
+  if (!participants.length) {
+    return (
+      <section
+        className="flex min-h-[140px] w-full items-center justify-center border-[3px] border-dashed border-pure-black bg-surface-container p-4 text-center text-label-sm font-bold text-on-surface-variant"
+        data-testid="camera-grid"
+        aria-label="Khu vực camera"
+      >
+        Chưa có học sinh bật camera.
+      </section>
+    );
+  }
 
   return (
     <section
-      className={`grid min-h-0 w-full gap-4 ${gridClass}`}
+      ref={gridRef}
+      className={compact ? 'w-full' : 'meeting-camera-grid flex h-full min-h-0 w-full flex-col'}
       data-testid="camera-grid"
       aria-label="Khu vực camera"
     >
-      {participants.map((participant) => (
-        <ParticipantTile
-          key={participant.id}
-          participant={participant}
-          speakerOn={speakerOn}
-          speakerDeviceId={speakerDeviceId}
-        />
-      ))}
+      <div
+        className={compact
+          ? 'grid w-full grid-cols-1 gap-3'
+          : 'meeting-camera-tiles mx-auto my-auto flex max-w-full flex-wrap justify-center gap-4'}
+        data-columns={compact ? undefined : columns}
+      >
+        {participants.map((participant) => (
+          <ParticipantTile
+            key={participant.id}
+            participant={participant}
+            speakerOn={speakerOn}
+            speakerDeviceId={speakerDeviceId}
+            showEmotion={showEmotion && participant.role === 'student'}
+            compact={compact}
+          />
+        ))}
+      </div>
     </section>
   );
 };

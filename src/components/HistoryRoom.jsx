@@ -1,41 +1,54 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { getMeetingHistory } from '../api/meetingApi';
+import { deleteRoom, getMeetingHistory } from '../api/meetingApi';
 import { getApiErrorMessage } from '../api/axiosClient';
 
-const analysisStatuses = {
-  awaiting_recording: { label: 'Chờ bản ghi', className: 'bg-surface-container-high text-on-surface', icon: 'videocam_off' },
-  awaiting_analysis: { label: 'Chờ yêu cầu AI', className: 'bg-bright-yellow text-pure-black', icon: 'hourglass_top' },
-  pending: { label: 'Đang chờ AI...', className: 'bg-orange-400 text-pure-black animate-pulse', icon: 'progress_activity' },
-  processing: { label: 'Đang xử lý AI...', className: 'bg-orange-400 text-pure-black animate-pulse', icon: 'progress_activity' },
-  completed: { label: 'Phân tích hoàn tất', className: 'bg-emerald-500 text-white', icon: 'check_circle' },
-  failed: { label: 'Phân tích thất bại', className: 'bg-vivid-red text-white', icon: 'error' },
-  not_required: { label: 'Realtime', className: 'bg-surface-container-high text-on-surface', icon: 'speed' },
-};
+const PAGE_SIZE = 20;
 
 const History = () => {
   const navigate = useNavigate();
+  const historyLengthRef = useRef(0);
   const [history, setHistory] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
   const [filterMode, setFilterMode] = useState('all');
   const [error, setError] = useState('');
+  const [deletingId, setDeletingId] = useState('');
 
-  const fetchHistory = async () => {
+  const fetchHistory = useCallback(async ({ append = false, refresh = false } = {}) => {
+    const limit = refresh ? Math.max(PAGE_SIZE, historyLengthRef.current) : PAGE_SIZE;
+    const offset = append ? historyLengthRef.current : 0;
     try {
-      const data = await getMeetingHistory();
-      setHistory(data?.items || []);
+      if (append) setLoadingMore(true);
+      const data = await getMeetingHistory({ offset, limit });
+      const items = data?.items || [];
+      if (append) {
+        setHistory((current) => {
+          const existingIds = new Set(current.map((item) => item.id));
+          const next = [...current, ...items.filter((item) => !existingIds.has(item.id))];
+          historyLengthRef.current = next.length;
+          return next;
+        });
+      } else {
+        historyLengthRef.current = items.length;
+        setHistory(items);
+      }
+      if (!refresh) setHasMore(items.length === limit);
+      if (refresh && items.length < limit) setHasMore(false);
       setError('');
     } catch (err) {
       setError(getApiErrorMessage(err, 'Không thể tải lịch sử phòng.'));
     } finally {
       setLoading(false);
+      setLoadingMore(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    fetchHistory();
-  }, []);
+    void fetchHistory();
+  }, [fetchHistory]);
 
   // Auto-refresh when any room is in 'processing' status
   useEffect(() => {
@@ -43,11 +56,11 @@ const History = () => {
     if (!hasProcessing) return;
 
     const interval = setInterval(() => {
-      fetchHistory();
+      void fetchHistory({ refresh: true });
     }, 2500);
 
     return () => clearInterval(interval);
-  }, [history]);
+  }, [fetchHistory, history]);
 
   const filteredHistory = history.filter((item) => {
     const matchesSearch =
@@ -57,15 +70,37 @@ const History = () => {
     const matchesFilter =
       filterMode === 'all' ||
       (filterMode === 'realtime' && item.analysisMode === 'realtime') ||
-      (filterMode === 'batch' && item.analysisMode === 'batch');
+      (filterMode === 'after_session' && item.analysisMode === 'after_session');
 
     return matchesSearch && matchesFilter;
   });
 
   const handleViewDetail = (meeting) => {
-    navigate('/bao-cao-cam-xuc', {
+    navigate('/report', {
       state: { meeting },
     });
+  };
+
+  const handleDelete = async (meeting) => {
+    const confirmed = window.confirm(
+      `Xóa vĩnh viễn buổi học #${meeting.code}? Thông tin, bản ghi và báo cáo của buổi học sẽ bị xóa và không thể khôi phục.`,
+    );
+    if (!confirmed) return;
+
+    setDeletingId(meeting.id);
+    setError('');
+    try {
+      await deleteRoom(meeting.id);
+      setHistory((current) => {
+        const next = current.filter((item) => item.id !== meeting.id);
+        historyLengthRef.current = next.length;
+        return next;
+      });
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'Không thể xóa buổi học.'));
+    } finally {
+      setDeletingId('');
+    }
   };
 
   const formatDate = (isoString) => {
@@ -89,7 +124,7 @@ const History = () => {
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             placeholder="Tìm theo tên lớp học, mã phòng..."
-            className="w-full px-3.5 py-2 bg-surface border-[2px] border-pure-black text-body-md font-bold focus:bg-bright-yellow outline-none shadow-[2px_2px_0px_#000000]"
+            className="w-full px-3.5 py-2 bg-surface border-[2px] border-pure-black text-body-md font-bold focus:bg-role-soft outline-none shadow-[2px_2px_0px_#000000]"
           />
         </div>
 
@@ -102,7 +137,7 @@ const History = () => {
             onClick={() => setFilterMode('all')}
             className={`px-3 py-1 text-label-sm font-bold border-[2px] border-pure-black transition-all cursor-pointer ${
               filterMode === 'all'
-                ? 'bg-bright-yellow text-pure-black shadow-[2px_2px_0px_#000000]'
+                ? 'bg-role-accent text-role-contrast shadow-[2px_2px_0px_#000000]'
                 : 'bg-surface hover:bg-surface-container text-on-surface'
             }`}
           >
@@ -110,10 +145,10 @@ const History = () => {
           </button>
           <button
             type="button"
-            onClick={() => setFilterMode('batch')}
+            onClick={() => setFilterMode('after_session')}
             className={`px-3 py-1 text-label-sm font-bold border-[2px] border-pure-black transition-all cursor-pointer ${
-              filterMode === 'batch'
-                ? 'bg-bright-yellow text-pure-black shadow-[2px_2px_0px_#000000]'
+              filterMode === 'after_session'
+                ? 'bg-role-accent text-role-contrast shadow-[2px_2px_0px_#000000]'
                 : 'bg-surface hover:bg-surface-container text-on-surface'
             }`}
           >
@@ -124,7 +159,7 @@ const History = () => {
             onClick={() => setFilterMode('realtime')}
             className={`px-3 py-1 text-label-sm font-bold border-[2px] border-pure-black transition-all cursor-pointer ${
               filterMode === 'realtime'
-                ? 'bg-bright-yellow text-pure-black shadow-[2px_2px_0px_#000000]'
+                ? 'bg-role-accent text-role-contrast shadow-[2px_2px_0px_#000000]'
                 : 'bg-surface hover:bg-surface-container text-on-surface'
             }`}
           >
@@ -158,18 +193,19 @@ const History = () => {
                 <th className="p-space-md border-r-[2px] border-pure-black">Tên lớp học</th>
                 <th className="p-space-md border-r-[2px] border-pure-black">Loại phân tích</th>
                 <th className="p-space-md border-r-[2px] border-pure-black">Thời gian</th>
-                <th className="p-space-md border-r-[2px] border-pure-black">Trạng thái</th>
-                <th className="p-space-md text-center">Hành động</th>
+                <th className="p-space-md border-r-[2px] border-pure-black text-center">Hành động</th>
+                <th className="w-20 p-space-md text-center">
+                  <span className="sr-only">Xóa buổi học</span>
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y-[2px] divide-pure-black text-body-sm">
               {filteredHistory.map((item) => {
-                const isBatch = item.analysisMode === 'batch';
+                const isAfterSession = item.analysisMode === 'after_session';
                 const isProcessing = ['pending', 'processing'].includes(item.analysis_status);
-                const isOngoing = item.status === 'active';
-                const statusInfo = isOngoing
-                  ? { label: 'Đang diễn ra', className: 'bg-emerald-500 text-white', icon: 'sensors' }
-                  : analysisStatuses[item.analysis_status] || analysisStatuses.not_required;
+                const reportUnavailable = !isAfterSession;
+                const actionDisabled = isProcessing || reportUnavailable;
+                const studentCount = item.studentIds?.length || (item.studentId ? 1 : 0);
 
                 return (
                   <tr key={item.id} className="hover:bg-surface-container-low transition-colors">
@@ -187,13 +223,13 @@ const History = () => {
                       </div>
                       <div className="text-body-sm text-on-surface-variant flex items-center gap-1 mt-0.5">
                         <span className="material-symbols-outlined text-[16px]">group</span>
-                        {item.studentId ? 2 : 1} người tham gia
+                        {studentCount + 1} người tham gia
                       </div>
                     </td>
 
                     {/* Analysis Mode Badge */}
                     <td className="p-space-md border-r-[2px] border-pure-black">
-                      {isBatch ? (
+                      {isAfterSession ? (
                         <span className="px-2.5 py-1 bg-royal-blue text-white text-label-sm font-bold border border-pure-black shadow-[2px_2px_0px_#000000] inline-flex items-center gap-1">
                           <span className="material-symbols-outlined text-[16px]">psychology</span>
                           AI đánh giá sau
@@ -214,28 +250,36 @@ const History = () => {
                       </div>
                     </td>
 
-                    {/* Status */}
-                    <td className="p-space-md border-r-[2px] border-pure-black">
-                      <span className={`px-2.5 py-1 text-label-sm font-bold border border-pure-black shadow-[2px_2px_0px_#000000] inline-flex items-center gap-1.5 ${statusInfo.className}`}>
-                        <span className={`material-symbols-outlined text-[16px] ${isProcessing ? 'animate-spin' : ''}`}>{statusInfo.icon}</span>
-                        {statusInfo.label}
-                      </span>
-                    </td>
-
                     {/* Action */}
-                    <td className="p-space-md text-center">
+                    <td className="p-space-md border-r-[2px] border-pure-black text-center">
                       <button
                         type="button"
-                        disabled={isProcessing}
+                        disabled={actionDisabled}
                         onClick={() => handleViewDetail(item)}
                         className={`px-3.5 py-1.5 font-bold text-label-md border-[2px] border-pure-black transition-all flex items-center justify-center gap-1 mx-auto cursor-pointer ${
-                          isProcessing
+                          actionDisabled
                             ? 'bg-surface-variant text-on-surface-variant opacity-60 cursor-not-allowed'
-                            : 'bg-bright-yellow text-pure-black shadow-[2px_2px_0px_#000000] hover:translate-x-0.5 hover:translate-y-0.5 hover:shadow-none'
+                            : 'bg-role-accent text-role-contrast shadow-[2px_2px_0px_#000000] hover:translate-x-0.5 hover:translate-y-0.5 hover:shadow-none'
                         }`}
                       >
-                        <span className="material-symbols-outlined text-[18px]">insights</span>
-                        Xem chi tiết
+                        <span className="material-symbols-outlined text-[18px]">{reportUnavailable ? 'block' : 'insights'}</span>
+                        {reportUnavailable ? 'Không có báo cáo' : 'Xem chi tiết'}
+                      </button>
+                    </td>
+
+                    {/* Delete */}
+                    <td className="w-20 p-space-md text-center">
+                      <button
+                        type="button"
+                        disabled={Boolean(deletingId)}
+                        onClick={() => handleDelete(item)}
+                        aria-label={`Xóa buổi học ${item.name || item.code || ''}`.trim()}
+                        title={deletingId === item.id ? 'Đang xóa buổi học' : 'Xóa buổi học'}
+                        className="inline-flex size-10 cursor-pointer items-center justify-center border-[2px] border-pure-black bg-vivid-red text-white shadow-[2px_2px_0px_#000000] transition-all hover:translate-x-0.5 hover:translate-y-0.5 hover:shadow-none focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-royal-blue active:translate-x-0.5 active:translate-y-0.5 active:shadow-none disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        <span className={`material-symbols-outlined text-[22px] ${deletingId === item.id ? 'animate-spin' : ''}`} aria-hidden="true">
+                          {deletingId === item.id ? 'progress_activity' : 'delete'}
+                        </span>
                       </button>
                     </td>
                   </tr>
@@ -243,6 +287,19 @@ const History = () => {
               })}
             </tbody>
           </table>
+        )}
+        {!loading && hasMore && (
+          <div className="flex items-center justify-center gap-3 border-t-[3px] border-pure-black p-4">
+            <span className="text-label-sm text-on-surface-variant">Đã tải {history.length} phòng</span>
+            <button
+              type="button"
+              disabled={loadingMore}
+              onClick={() => fetchHistory({ append: true })}
+              className="px-4 py-2 bg-role-accent text-role-contrast border-[2px] border-pure-black font-bold text-label-sm shadow-[2px_2px_0px_#000000] disabled:opacity-50"
+            >
+              {loadingMore ? 'Đang tải...' : `Tải thêm ${PAGE_SIZE} phòng`}
+            </button>
+          </div>
         )}
       </div>
     </div>

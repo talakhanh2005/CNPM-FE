@@ -1,3 +1,41 @@
+const getRecordingButtonContent = ({
+  isRecording,
+  recordingBusy,
+  recordingLocked,
+  recordingNeedsUpload,
+  recordingForAnalysis,
+}) => {
+  let ariaLabel;
+  let icon;
+  let label;
+
+  if (recordingLocked && isRecording) {
+    ariaLabel = 'Đang ghi hình đến khi giáo viên đóng phòng';
+    icon = 'fiber_manual_record';
+    label = 'Đang ghi đến khi đóng phòng';
+  } else if (recordingLocked && recordingNeedsUpload) {
+    ariaLabel = 'Các bản ghi đang chờ tải lên';
+    icon = 'cloud_upload';
+    label = 'Chờ tải bản ghi lên';
+  } else if (recordingLocked) {
+    ariaLabel = 'Các bản ghi đã tải lên';
+    icon = 'cloud_done';
+    label = 'Các bản ghi đã tải lên';
+  } else if (isRecording) {
+    ariaLabel = 'Dừng ghi hình';
+    icon = 'stop_circle';
+    label = 'Dừng Ghi hình';
+  } else {
+    ariaLabel = recordingForAnalysis ? 'Bắt đầu ghi hình để AI phân tích' : 'Bắt đầu ghi hình';
+    icon = 'fiber_manual_record';
+    label = recordingForAnalysis ? 'Ghi hình (AI)' : 'Ghi hình';
+  }
+
+  if (recordingBusy) label = recordingForAnalysis ? 'Đang tải...' : 'Đang lưu...';
+
+  return { ariaLabel, icon, label };
+};
+
 const MeetingControls = ({
   mediaState,
   activeDialog,
@@ -5,13 +43,24 @@ const MeetingControls = ({
   onDialogToggle,
   onLeave,
   leaving = false,
+  hideLeave = false,
   isTeacher = false,
   isRecording = false,
+  recordingLocked = false,
+  recordingNeedsUpload = false,
   recordingBusy = false,
   recordingForAnalysis = false,
   emotionPanelEnabled = true,
   onRecordToggle,
 }) => {
+  const recordingButton = getRecordingButtonContent({
+    isRecording,
+    recordingBusy,
+    recordingLocked,
+    recordingNeedsUpload,
+    recordingForAnalysis,
+  });
+
   return (
     <footer className="h-20 bg-off-white border-t-[3px] border-pure-black shadow-[0px_-4px_0px_#000000] px-gutter flex items-center justify-between shrink-0 z-30">
       {/* Left Media Controls */}
@@ -75,24 +124,20 @@ const MeetingControls = ({
         {isTeacher && (
           <button
             type="button"
-            disabled={recordingBusy}
+            disabled={recordingBusy || recordingLocked}
             onClick={onRecordToggle}
-            aria-label={isRecording ? 'Dừng ghi hình' : recordingForAnalysis ? 'Bắt đầu ghi hình để AI phân tích' : 'Bắt đầu ghi hình và lưu về máy'}
+            aria-label={recordingButton.ariaLabel}
             className={`flex items-center gap-1.5 px-3 py-2 sm:px-4 sm:py-2.5 border-[3px] border-pure-black shadow-[3px_3px_0px_#000000] active:translate-x-[2px] active:translate-y-[2px] active:shadow-[1px_1px_0px_#000000] transition-all font-headline font-bold text-label-md cursor-pointer disabled:opacity-50 ${
               isRecording
                 ? 'bg-vivid-red text-white animate-pulse'
-                : 'bg-bright-yellow text-pure-black hover:bg-yellow-400'
+                : 'bg-vivid-red text-on-error'
             }`}
           >
             <span className="material-symbols-outlined text-[20px]">
-              {isRecording ? 'stop_circle' : 'fiber_manual_record'}
+              {recordingButton.icon}
             </span>
             <span className="hidden sm:inline">
-              {recordingBusy
-                ? recordingForAnalysis ? 'Đang tải...' : 'Đang lưu...'
-                : isRecording
-                  ? 'Dừng Ghi hình'
-                  : recordingForAnalysis ? 'Ghi hình (AI)' : 'Ghi hình về máy'}
+              {recordingButton.label}
             </span>
           </button>
         )}
@@ -107,7 +152,7 @@ const MeetingControls = ({
           aria-label="Trò chuyện"
           className={`flex items-center gap-1.5 px-3 py-2 sm:px-4 sm:py-2.5 border-[3px] border-pure-black shadow-[3px_3px_0px_#000000] transition-all font-headline font-bold text-label-md cursor-pointer ${
             activeDialog === 'chat'
-              ? 'bg-bright-yellow text-on-surface translate-x-0.5 translate-y-0.5 shadow-none'
+              ? 'bg-role-accent text-role-contrast translate-x-0.5 translate-y-0.5 shadow-none'
               : 'bg-surface-container hover:bg-surface-container-high text-on-surface'
           }`}
         >
@@ -121,7 +166,7 @@ const MeetingControls = ({
           aria-label="Tài liệu học tập"
           className={`flex items-center gap-1.5 px-3 py-2 sm:px-4 sm:py-2.5 border-[3px] border-pure-black shadow-[3px_3px_0px_#000000] transition-all font-headline font-bold text-label-md cursor-pointer ${
             activeDialog === 'materials'
-              ? 'bg-bright-yellow text-on-surface translate-x-0.5 translate-y-0.5 shadow-none'
+              ? 'bg-role-accent text-role-contrast translate-x-0.5 translate-y-0.5 shadow-none'
               : 'bg-surface-container hover:bg-surface-container-high text-on-surface'
           }`}
         >
@@ -130,14 +175,14 @@ const MeetingControls = ({
         </button>
 
         {/* Realtime emotion is unavailable in after-session analysis mode. */}
-        {emotionPanelEnabled && (
+        {isTeacher && emotionPanelEnabled && (
           <button
             type="button"
             onClick={() => onDialogToggle('emotion')}
             aria-label="Phân tích cảm xúc"
             className={`flex items-center gap-1.5 px-3 py-2 sm:px-4 sm:py-2.5 border-[3px] border-pure-black shadow-[3px_3px_0px_#000000] transition-all font-headline font-bold text-label-md cursor-pointer ${
               activeDialog === 'emotion'
-                ? 'bg-bright-yellow text-on-surface translate-x-0.5 translate-y-0.5 shadow-none'
+                ? 'bg-role-accent text-role-contrast translate-x-0.5 translate-y-0.5 shadow-none'
                 : 'bg-surface-container hover:bg-surface-container-high text-on-surface'
             }`}
           >
@@ -155,7 +200,7 @@ const MeetingControls = ({
           aria-label="Cài đặt"
           className={`p-2 sm:p-2.5 border-[3px] border-pure-black shadow-[3px_3px_0px_#000000] transition-all cursor-pointer ${
             activeDialog === 'settings'
-              ? 'bg-bright-yellow text-on-surface translate-x-0.5 translate-y-0.5 shadow-none'
+              ? 'bg-role-accent text-role-contrast translate-x-0.5 translate-y-0.5 shadow-none'
               : 'bg-surface-container hover:bg-surface-container-high text-on-surface'
           }`}
         >
@@ -163,15 +208,17 @@ const MeetingControls = ({
         </button>
 
         {/* Leave Room Button */}
-        <button
-          type="button"
-          disabled={leaving}
-          onClick={onLeave}
-          className="flex items-center gap-1.5 px-4 py-2 sm:px-5 sm:py-2.5 bg-vivid-red text-on-error hover:bg-error border-[3px] border-pure-black shadow-[3px_3px_0px_#000000] active:translate-x-[2px] active:translate-y-[2px] active:shadow-[1px_1px_0px_#000000] transition-all font-headline font-bold text-label-md uppercase cursor-pointer disabled:opacity-50"
-        >
-          <span className="material-symbols-outlined text-[20px]">logout</span>
-          <span>{leaving ? 'Đang thoát...' : 'Rời phòng'}</span>
-        </button>
+        {!hideLeave && (
+          <button
+            type="button"
+            disabled={leaving}
+            onClick={onLeave}
+            className="flex items-center gap-1.5 px-4 py-2 sm:px-5 sm:py-2.5 bg-vivid-red text-on-error hover:bg-error border-[3px] border-pure-black shadow-[3px_3px_0px_#000000] active:translate-x-[2px] active:translate-y-[2px] active:shadow-[1px_1px_0px_#000000] transition-all font-headline font-bold text-label-md uppercase cursor-pointer disabled:opacity-50"
+          >
+            <span className="material-symbols-outlined text-[20px]">logout</span>
+            <span>{leaving ? 'Đang thoát...' : 'Rời phòng'}</span>
+          </button>
+        )}
       </div>
     </footer>
   );

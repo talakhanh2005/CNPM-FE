@@ -59,6 +59,9 @@
   --color-royal-blue: #0055FF;
   --color-vivid-red: #FF3333;
   --color-off-white: #F8F8F0;
+  --color-role-accent: #FFDE00;
+  --color-role-contrast: #000000;
+  --color-role-soft: #FFF5B1;
 
   --spacing-space-xs: 4px;
   --spacing-space-sm: 8px;
@@ -70,6 +73,90 @@
 
   --font-headline: "Space Grotesk", sans-serif;
   --font-body: "Space Grotesk", sans-serif;
+}
+
+.role-theme-teacher {
+  --color-role-accent: var(--color-royal-blue);
+  --color-role-contrast: #ffffff;
+  --color-role-soft: #dce1ff;
+}
+
+.role-theme-student {
+  --color-role-accent: var(--color-bright-yellow);
+  --color-role-contrast: #000000;
+  --color-role-soft: #fff5b1;
+}
+
+.meeting-camera-grid {
+  container-type: inline-size;
+}
+
+.meeting-camera-tiles {
+  width: var(--camera-max-width-1, 100%);
+}
+
+.meeting-camera-tiles > .meeting-camera-tile {
+  flex: 0 0 100%;
+}
+
+.meeting-camera-tiles[data-columns="2"] {
+  width: var(--camera-max-width-2, 100%);
+}
+
+.meeting-camera-tiles[data-columns="2"] > .meeting-camera-tile {
+  flex-basis: calc((100% - 16px) / 2 - 1px);
+}
+
+.meeting-camera-tiles[data-columns="3"] {
+  width: var(--camera-max-width-3, 100%);
+}
+
+.meeting-camera-tiles[data-columns="3"] > .meeting-camera-tile {
+  flex-basis: calc((100% - 32px) / 3 - 1px);
+}
+
+.meeting-camera-tiles[data-columns="4"] {
+  width: var(--camera-max-width-4, 100%);
+}
+
+.meeting-camera-tiles[data-columns="4"] > .meeting-camera-tile {
+  flex-basis: calc((100% - 48px) / 4 - 1px);
+}
+
+@container (max-width: 999px) {
+  .meeting-camera-tiles[data-columns="4"] {
+    width: var(--camera-max-width-3, 100%);
+  }
+
+  .meeting-camera-tiles[data-columns="4"] > .meeting-camera-tile {
+    flex-basis: calc((100% - 32px) / 3 - 1px);
+  }
+}
+
+@container (max-width: 699px) {
+  .meeting-camera-tiles[data-columns="3"],
+  .meeting-camera-tiles[data-columns="4"] {
+    width: var(--camera-max-width-2, 100%);
+  }
+
+  .meeting-camera-tiles[data-columns="3"] > .meeting-camera-tile,
+  .meeting-camera-tiles[data-columns="4"] > .meeting-camera-tile {
+    flex-basis: calc((100% - 16px) / 2 - 1px);
+  }
+}
+
+@container (max-width: 559px) {
+  .meeting-camera-tiles[data-columns="2"],
+  .meeting-camera-tiles[data-columns="3"],
+  .meeting-camera-tiles[data-columns="4"] {
+    width: var(--camera-max-width-1, 100%);
+  }
+
+  .meeting-camera-tiles[data-columns="2"] > .meeting-camera-tile,
+  .meeting-camera-tiles[data-columns="3"] > .meeting-camera-tile,
+  .meeting-camera-tiles[data-columns="4"] > .meeting-camera-tile {
+    flex-basis: 100%;
+  }
 }
 
 @keyframes teacherContentEnter {

@@ -5,13 +5,14 @@ const dataOf = (request) => request.then((response) => response.data);
 const normalizeParticipant = (participant) => ({
   ...participant,
   id: participant.user_id,
+  fullName: participant.full_name || null,
   joinedAt: participant.joined_at,
   leftAt: participant.left_at,
 });
 
 export const normalizeMeeting = (meeting) => {
   if (!meeting) return null;
-  const analysisMode = meeting.mode === 'after_session' ? 'batch' : 'realtime';
+  const analysisMode = meeting.mode === 'after_session' ? 'after_session' : 'realtime';
   const status = meeting.status === 'ongoing'
     ? 'active'
     : meeting.status === 'ended'
@@ -23,6 +24,7 @@ export const normalizeMeeting = (meeting) => {
     name: meeting.name || `Phòng học #${meeting.code}`,
     hostId: meeting.teacher_id,
     studentId: meeting.student_id,
+    studentIds: meeting.student_ids || (meeting.student_id ? [meeting.student_id] : []),
     analysisMode,
     emotionRecognition: analysisMode === 'realtime',
     status,
@@ -34,7 +36,7 @@ export const normalizeMeeting = (meeting) => {
 
 export const createRoom = ({ analysisMode }) => dataOf(axiosClient.post('/meetings', {
   status: 'ongoing',
-  mode: analysisMode === 'batch' ? 'after_session' : 'realtime',
+  mode: analysisMode === 'after_session' ? 'after_session' : 'realtime',
 })).then(normalizeMeeting);
 
 export const getRoom = (meetingId) => (
@@ -51,6 +53,10 @@ export const leaveRoom = (meetingId) => (
 
 export const closeRoom = (meetingId) => (
   dataOf(axiosClient.post(`/meetings/${meetingId}/end`)).then(normalizeMeeting)
+);
+
+export const deleteRoom = (meetingId) => (
+  dataOf(axiosClient.delete(`/meetings/${meetingId}`))
 );
 
 export const startRoom = (meetingId) => (
@@ -70,10 +76,11 @@ export const getMeetingHistory = (params = {}) => dataOf(axiosClient.get('/meeti
     })),
   }));
 
-export const uploadMeetingRecording = (meetingId, videoBlob) => dataOf(axiosClient.post(
+export const uploadMeetingRecording = (meetingId, studentId, videoBlob) => dataOf(axiosClient.post(
   `/meetings/${meetingId}/recordings`,
   videoBlob,
   {
+    params: { student_id: studentId },
     headers: {
       'Content-Type': videoBlob.type || 'video/webm',
     },

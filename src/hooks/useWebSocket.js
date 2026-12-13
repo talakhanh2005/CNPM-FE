@@ -19,6 +19,15 @@ const toWireMessages = (message) => {
       { type: 'MIC_STATUS', payload: { enabled: Boolean(message.payload.mic) } },
     ];
   }
+  if (message.type === 'document.present') {
+    return [{ type: 'DOCUMENT_PRESENT', payload: message.payload }];
+  }
+  if (message.type === 'document.page') {
+    return [{ type: 'DOCUMENT_PAGE', payload: message.payload }];
+  }
+  if (message.type === 'document.stop') {
+    return [{ type: 'DOCUMENT_STOP', payload: {} }];
+  }
   if (message.type === 'room.leave') return [{ type: 'LEAVE' }];
   return [message];
 };
@@ -31,17 +40,33 @@ const fromWireMessage = (message) => {
   if (!event?.type) return [];
 
   if (event.type === 'JOIN' && Array.isArray(event.peers)) {
-    return event.peers.map((peer) => ({
+    const events = event.peers.map((peer) => ({
       type: 'participant.present',
       senderId: peer.user_id,
-      payload: { participant: { id: peer.user_id, role: peer.role } },
+      payload: {
+        participant: {
+          id: peer.user_id,
+          role: peer.role,
+          fullName: peer.full_name,
+        },
+      },
     }));
+    if (event.presentation?.material_id) {
+      events.push({ type: 'document.present', payload: event.presentation, fromSnapshot: true });
+    }
+    return events;
   }
   if (event.type === 'JOIN') {
     return [{
       type: 'participant.joined',
       senderId: event.sender_id,
-      payload: { participant: { id: event.sender_id, role: event.role } },
+      payload: {
+        participant: {
+          id: event.sender_id,
+          role: event.role,
+          fullName: event.full_name,
+        },
+      },
     }];
   }
   if (event.type === 'LEAVE') {
@@ -62,6 +87,15 @@ const fromWireMessage = (message) => {
   }
   if (event.type === 'FRAME_RESULT') {
     return [{ ...event, senderId: event.student_id, payload: event }];
+  }
+  if (event.type === 'DOCUMENT_PRESENT') {
+    return [{ type: 'document.present', senderId: event.sender_id, payload: event.payload }];
+  }
+  if (event.type === 'DOCUMENT_PAGE') {
+    return [{ type: 'document.page', senderId: event.sender_id, payload: event.payload }];
+  }
+  if (event.type === 'DOCUMENT_STOP') {
+    return [{ type: 'document.stop', senderId: event.sender_id, payload: {} }];
   }
   return [{ ...event, senderId: event.sender_id }];
 };
@@ -96,10 +130,11 @@ const useWebSocket = ({ meetingId, user, onEvent, onStatus }) => {
       if (disposed) return;
       updateStatus(reconnectAttempts ? 'reconnecting' : 'connecting');
       nativeSocket = new WebSocket(meetingWebSocketUrl(meetingId));
+      let authenticated = false;
 
       const transport = {
         send(message) {
-          if (nativeSocket?.readyState !== WebSocket.OPEN) return false;
+          if (!authenticated || nativeSocket?.readyState !== WebSocket.OPEN) return false;
           toWireMessages(message).forEach((wireMessage) => nativeSocket.send(JSON.stringify(wireMessage)));
           return true;
         },
@@ -111,9 +146,7 @@ const useWebSocket = ({ meetingId, user, onEvent, onStatus }) => {
       socketRef.current = transport;
 
       nativeSocket.onopen = () => {
-        reconnectAttempts = 0;
         lastErrorCode = null;
-        updateStatus('connected');
         nativeSocket.send(JSON.stringify({ type: 'AUTH', token: getAccessToken() }));
       };
 
@@ -121,6 +154,11 @@ const useWebSocket = ({ meetingId, user, onEvent, onStatus }) => {
         try {
           const message = JSON.parse(data);
           if (!message.success) lastErrorCode = message.data?.code;
+          if (message.success && message.data?.type === 'JOIN' && Array.isArray(message.data.peers)) {
+            authenticated = true;
+            reconnectAttempts = 0;
+            updateStatus('connected');
+          }
           fromWireMessage(message).forEach((event) => {
             if (event.type === 'room.ended') ended = true;
             callbacksRef.current.onEvent?.(event);
@@ -128,7 +166,7 @@ const useWebSocket = ({ meetingId, user, onEvent, onStatus }) => {
         } catch {
           callbacksRef.current.onEvent?.({
             type: 'socket.error',
-            message: 'WebSocket trả về dữ liệu không hợp lệ.',
+            message: 'Kết nối phòng gặp lỗi. Vui lòng thử lại.',
           });
         }
       };

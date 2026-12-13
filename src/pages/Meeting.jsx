@@ -1,20 +1,33 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import CameraGrid from '../components/CameraGrid';
+import LoadingPage from '../components/LoadingPage';
+import MaterialViewer from '../components/MaterialViewer';
 import MeetingControls from '../components/MeetingControls';
+import MeetingTimer from '../components/MeetingTimer';
 import MeetingDialog from '../layouts/MeetingDialog';
 import useAuth from '../hooks/useAuth';
 import useEmotionMonitoring from '../hooks/useEmotionMonitoring';
+import useMeetingRecording from '../hooks/useMeetingRecording';
 import useWebRTC from '../hooks/useWebRTC';
 import useWebSocket from '../hooks/useWebSocket';
-import { closeRoom, getIceConfig, getRecordingPlayback, getRoom, leaveRoom, uploadMeetingRecording } from '../api/meetingApi';
-import { getRecordingStatus, requestRecordingAnalysis } from '../api/reportApi';
+import { closeRoom, getIceConfig, getRoom, leaveRoom } from '../api/meetingApi';
+import { getPresentedMaterial } from '../api/materialApi';
 import { getApiErrorMessage } from '../api/axiosClient';
 import { fallbackIceServers, normalizeIceServers } from '../config/iceServers';
 import { takeRetainedMediaStream } from '../utils/mediaSession';
-import { getEmotionMeta, percentOf } from '../utils/emotions';
+import { formatMeetingDuration } from '../utils/meetingTimer';
 
 const defaultMediaState = { mic: false, speaker: true, camera: false };
+
+const socketErrorMessages = {
+  ROOM_FULL: 'Phòng học đã đủ người tham gia.',
+  MEETING_NOT_FOUND: 'Không tìm thấy phòng học.',
+  MEETING_NOT_ACTIVE: 'Phòng học chưa bắt đầu hoặc đã kết thúc.',
+  MEETING_ENDED: 'Phòng học đã kết thúc.',
+  TOKEN_EXPIRED: 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.',
+  PEER_OFFLINE: 'Người tham gia đã ngắt kết nối.',
+};
 
 const Meeting = () => {
   const { roomId } = useParams();
@@ -40,160 +53,54 @@ const Meeting = () => {
   const sendRef = useRef(() => false);
   const hasLeftRoomRef = useRef(false);
   const exitGuardArmedRef = useRef(false);
-  const mediaRecorderRef = useRef(null);
-  const recordingChunksRef = useRef([]);
-  const recordTimerRef = useRef(null);
+  const participantRefreshPromiseRef = useRef(null);
+  const presentationRequestRef = useRef(0);
+  const activePresentationIdRef = useRef(null);
+  const hiddenPresentationRef = useRef(null);
 
   const [localStream, setLocalStream] = useState(null);
   const [mediaState, setMediaState] = useState(initialMediaState);
   const [mediaLoading, setMediaLoading] = useState(Boolean(initialMediaState.camera || initialMediaState.mic));
   const [mediaError, setMediaError] = useState('');
   const [roomError, setRoomError] = useState('');
+  const [socketError, setSocketError] = useState('');
   const [leaving, setLeaving] = useState(false);
   const [closing, setClosing] = useState(false);
   const [dialogPanel, setDialogPanel] = useState(null);
   const [dialogVisible, setDialogVisible] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState('connecting');
-  const [sessionSeconds, setSessionSeconds] = useState(0);
-  const [isRecording, setIsRecording] = useState(false);
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
-  const [recordingBusy, setRecordingBusy] = useState(false);
-  const [recording, setRecording] = useState(null);
-  const [recordingStatus, setRecordingStatus] = useState(null);
-  const [recordingError, setRecordingError] = useState('');
-  const [latestEmotion, setLatestEmotion] = useState(null);
+  const [emotionsByStudentId, setEmotionsByStudentId] = useState({});
   const [toastMessage, setToastMessage] = useState('');
   const [iceConfig, setIceConfig] = useState({ meetingId: null, servers: fallbackIceServers });
-  const activeRoomError = roomError || (!roomLoading && !room ? 'Không tìm thấy dữ liệu phòng. Hãy tham gia lại từ trang chủ.' : '');
+  const [presentedMaterial, setPresentedMaterial] = useState(null);
+  const [presentationPage, setPresentationPage] = useState(1);
+  const [presentationLoading, setPresentationLoading] = useState(false);
+  const [presentationError, setPresentationError] = useState('');
+  const [presentationBusyId, setPresentationBusyId] = useState('');
+  const activeRoomError = roomError || socketError || (!roomLoading && !room ? 'Không tìm thấy dữ liệu phòng. Hãy tham gia lại từ trang chủ.' : '');
 
   const isTeacher = user?.role === 'teacher';
+  const presentationActive = Boolean(presentedMaterial || presentationLoading || presentationError);
+  const isAfterSession = room?.analysisMode === 'after_session';
   const emotionPanelEnabled = room?.analysisMode === 'realtime';
+  const emotionViewEnabled = emotionPanelEnabled && isTeacher;
   const iceConfigReady = Boolean(room?.id && iceConfig.meetingId === room.id);
+  const participantDirectory = useMemo(() => new Map(
+    (room?.participants || []).map((participant) => [
+      String(participant.id || participant.user_id),
+      participant,
+    ]),
+  ), [room?.participants]);
 
-  const handleStartRecord = () => {
-    try {
-      const streamToRecord = remoteParticipants.find((participant) => (
-        participant.role === 'student'
-        && participant.stream?.getVideoTracks().some((track) => track.readyState === 'live')
-      ))?.stream;
-      if (!window.MediaRecorder) throw new Error('Trình duyệt không hỗ trợ ghi hình.');
-      if (!streamToRecord) throw new Error('Chưa nhận được video của học sinh để ghi hình.');
-
-      const mimeType = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
-        .find((type) => MediaRecorder.isTypeSupported?.(type));
-      const recorder = new MediaRecorder(streamToRecord, mimeType ? { mimeType } : undefined);
-      recordingChunksRef.current = [];
-      recorder.ondataavailable = ({ data }) => {
-        if (data?.size) recordingChunksRef.current.push(data);
-      };
-      recorder.start(1000);
-      mediaRecorderRef.current = recorder;
-      setRecordingError('');
-    } catch (error) {
-      const message = error.message || 'Không thể bắt đầu ghi hình.';
-      setRecordingError(message);
-      setToastMessage(message);
-      setTimeout(() => setToastMessage(''), 5000);
-      return;
+  const handleEmotionResult = useCallback((result) => {
+    if (!result) return;
+    if (result.student_id) {
+      setEmotionsByStudentId((current) => ({
+        ...current,
+        [result.student_id]: result,
+      }));
     }
-
-    setIsRecording(true);
-    setRecordingSeconds(0);
-    clearInterval(recordTimerRef.current);
-    recordTimerRef.current = setInterval(() => {
-      setRecordingSeconds((s) => s + 1);
-    }, 1000);
-  };
-
-  const handleStopRecord = async () => {
-    const recorder = mediaRecorderRef.current;
-    clearInterval(recordTimerRef.current);
-    setIsRecording(false);
-    setRecordingBusy(true);
-    setRecordingError('');
-
-    try {
-      if (!recorder || !room?.id) throw new Error('Không có dữ liệu ghi hình.');
-      if (recorder.state !== 'inactive') {
-        await new Promise((resolve, reject) => {
-          recorder.addEventListener('stop', resolve, { once: true });
-          recorder.addEventListener('error', reject, { once: true });
-          recorder.stop();
-        });
-      }
-      const videoBlob = new Blob(recordingChunksRef.current, {
-        type: recorder.mimeType || 'video/webm',
-      });
-      if (!videoBlob.size) throw new Error('Bản ghi trống.');
-
-      if (room.analysisMode === 'realtime') {
-        const extension = videoBlob.type.includes('mp4') ? 'mp4' : 'webm';
-        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-        const downloadUrl = URL.createObjectURL(videoBlob);
-        const anchor = document.createElement('a');
-        anchor.href = downloadUrl;
-        anchor.download = `meeting-${room.code || room.id}-${timestamp}.${extension}`;
-        document.body.appendChild(anchor);
-        anchor.click();
-        anchor.remove();
-        window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
-        recordingChunksRef.current = [];
-        mediaRecorderRef.current = null;
-        setToastMessage('Đã lưu bản ghi về máy. Video realtime không được gửi lên backend.');
-        setTimeout(() => setToastMessage(''), 5000);
-        return;
-      }
-
-      const uploaded = await uploadMeetingRecording(room.id, videoBlob);
-      setRecording(uploaded);
-      recordingChunksRef.current = [];
-      mediaRecorderRef.current = null;
-      try {
-        const nextStatus = await requestRecordingAnalysis(uploaded.id);
-        setRecordingStatus(nextStatus);
-        setToastMessage('Bản ghi đã lưu, AI đang phân tích trong nền.');
-      } catch (analysisError) {
-        setRecordingStatus({ status: uploaded.status || 'uploaded' });
-        setRecordingError(getApiErrorMessage(analysisError, 'Bản ghi đã lưu nhưng chưa thể yêu cầu AI phân tích.'));
-        setToastMessage('Bản ghi đã lưu. Bạn có thể yêu cầu phân tích lại trong phần cài đặt.');
-      }
-      setTimeout(() => setToastMessage(''), 5000);
-    } catch (error) {
-      mediaRecorderRef.current = null;
-      setRecordingError(getApiErrorMessage(error, 'Không thể lưu bản ghi.'));
-      setToastMessage('Không thể lưu bản ghi. Vui lòng thử lại.');
-      setTimeout(() => setToastMessage(''), 5000);
-    } finally {
-      setRecordingBusy(false);
-    }
-  };
-
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setSessionSeconds((sec) => sec + 1);
-    }, 1000);
-    return () => clearInterval(timer);
   }, []);
-
-  useEffect(() => () => {
-    clearInterval(recordTimerRef.current);
-    const recorder = mediaRecorderRef.current;
-    if (recorder && recorder.state !== 'inactive') {
-      try {
-        recorder.stop();
-      } catch {
-        // Recorder may already be stopping while the meeting unmounts.
-      }
-    }
-    mediaRecorderRef.current = null;
-  }, []);
-
-  const formatTimer = (seconds) => {
-    const hrs = String(Math.floor(seconds / 3600)).padStart(2, '0');
-    const mins = String(Math.floor((seconds % 3600) / 60)).padStart(2, '0');
-    const secs = String(seconds % 60).padStart(2, '0');
-    return `${hrs}:${mins}:${secs}`;
-  };
 
   useEffect(() => {
     const roomFromNavigation = navigationState?.room;
@@ -287,6 +194,57 @@ const Meeting = () => {
     return () => { active = false; };
   }, [room?.id]);
 
+  const refreshRoomParticipants = useCallback(() => {
+    const meetingId = room?.id;
+    if (!meetingId) return Promise.resolve(null);
+    if (participantRefreshPromiseRef.current) return participantRefreshPromiseRef.current;
+
+    const request = getRoom(meetingId)
+      .then((nextRoom) => {
+        setRoom((current) => current?.id === meetingId ? nextRoom : current);
+        return nextRoom;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (participantRefreshPromiseRef.current === request) {
+          participantRefreshPromiseRef.current = null;
+        }
+      });
+    participantRefreshPromiseRef.current = request;
+    return request;
+  }, [room?.id]);
+
+  const clearLocalPresentation = useCallback(() => {
+    presentationRequestRef.current += 1;
+    setPresentedMaterial(null);
+    setPresentationPage(1);
+    setPresentationLoading(false);
+    setPresentationError('');
+    setPresentationBusyId('');
+  }, []);
+
+  const loadPresentedMaterial = useCallback(async (materialId, page = 1, { silent = false } = {}) => {
+    const meetingId = room?.id;
+    if (!meetingId || !materialId) return null;
+    const requestId = presentationRequestRef.current + 1;
+    presentationRequestRef.current = requestId;
+    if (!silent) setPresentationLoading(true);
+    setPresentationError('');
+    try {
+      const material = await getPresentedMaterial(meetingId, materialId);
+      if (presentationRequestRef.current !== requestId) return null;
+      setPresentedMaterial(material);
+      if (!silent) setPresentationPage(Math.max(1, Number(page) || 1));
+      return material;
+    } catch (error) {
+      if (presentationRequestRef.current !== requestId) return null;
+      setPresentationError(getApiErrorMessage(error, 'Không thể mở tài liệu đang trình chiếu.'));
+      return null;
+    } finally {
+      if (presentationRequestRef.current === requestId && !silent) setPresentationLoading(false);
+    }
+  }, [room?.id]);
+
   const { remoteParticipants, handleEvent } = useWebRTC({
     user,
     localStream,
@@ -294,6 +252,25 @@ const Meeting = () => {
     iceServers: iceConfig.servers,
     send: (message) => sendRef.current(message),
   });
+
+  const {
+    isRecording,
+    recordingSeconds,
+    recordingBusy,
+    recordings,
+    recordingStatuses,
+    recordingError,
+    recordingNeedsUpload,
+    recordingStarted,
+    hasRecordingToFinalize,
+    handleStartRecord,
+    handleStopRecord,
+    handleRetryRecordingUpload: retryRecordingUpload,
+    handleDownloadPendingRecording,
+    handleAnalyzeRecording,
+    handlePlaybackRecording,
+  } = useMeetingRecording({ room, remoteParticipants, setToastMessage });
+
   const { send, close } = useWebSocket({
     meetingId: iceConfigReady ? room?.id : null,
     user,
@@ -305,22 +282,73 @@ const Meeting = () => {
       }
       if (event?.type === 'socket.error') {
         if (['AI_BUSY', 'RATE_LIMITED', 'FRAME_TOO_LARGE'].includes(event.payload?.code)) return;
-        setRoomError(event.message || 'Kết nối phòng gặp lỗi.');
+        setSocketError(socketErrorMessages[event.payload?.code] || 'Kết nối phòng gặp lỗi. Vui lòng thử lại.');
         return;
       }
-      if (event?.type === 'EMOTION' || event?.type === 'FRAME_RESULT') {
-        setLatestEmotion(event.payload || event);
+      if (event?.type === 'EMOTION' && isTeacher) {
+        handleEmotionResult(event.payload || event);
+      }
+      if (event?.type === 'document.present') {
+        const materialId = event.payload?.material_id;
+        if (materialId) {
+          activePresentationIdRef.current = materialId;
+          const hidden = hiddenPresentationRef.current;
+          if (!(event.fromSnapshot && hidden?.meetingId === room?.id && hidden.materialId === materialId)) {
+            hiddenPresentationRef.current = null;
+            void loadPresentedMaterial(materialId, event.payload?.page);
+          }
+        }
+      }
+      if (event?.type === 'document.page') {
+        const materialId = event.payload?.material_id;
+        if (materialId) {
+          activePresentationIdRef.current = materialId;
+        }
+        const hidden = hiddenPresentationRef.current;
+        if (!(materialId && hidden?.meetingId === room?.id && hidden.materialId === materialId)) {
+          hiddenPresentationRef.current = null;
+          if (materialId && presentedMaterial?.id !== materialId) {
+            void loadPresentedMaterial(materialId, event.payload?.page);
+          } else {
+            setPresentationPage(Math.max(1, Number(event.payload?.page) || 1));
+          }
+        }
+      }
+      if (event?.type === 'document.stop') {
+        activePresentationIdRef.current = null;
+        hiddenPresentationRef.current = null;
+        clearLocalPresentation();
+      }
+      if (['participant.joined', 'participant.present'].includes(event?.type)) {
+        const participant = event.payload?.participant;
+        const knownParticipant = participantDirectory.get(String(participant?.id || event.senderId));
+        const knownName = participant?.fullName
+          || knownParticipant?.fullName
+          || knownParticipant?.full_name;
+        if (!knownName) void refreshRoomParticipants();
       }
       void handleEvent(event);
     },
-    onStatus: setConnectionStatus,
+    onStatus: (status) => {
+      setConnectionStatus(status);
+      if (status === 'connected') setSocketError('');
+    },
   });
 
   useEffect(() => {
     sendRef.current = send;
   }, [send]);
 
-  const monitoringStatus = useEmotionMonitoring({
+  useEffect(() => {
+    if (!presentedMaterial?.id) return undefined;
+    const expiresIn = Math.max(60, Number(presentedMaterial.expires_in) || 300);
+    const refreshTimer = window.setTimeout(() => {
+      void loadPresentedMaterial(presentedMaterial.id, presentationPage, { silent: true });
+    }, Math.max(30, expiresIn - 30) * 1000);
+    return () => window.clearTimeout(refreshTimer);
+  }, [loadPresentedMaterial, presentationPage, presentedMaterial?.expires_in, presentedMaterial?.id]);
+
+  useEmotionMonitoring({
     enabled: Boolean(
       user?.role === 'student'
       && room?.analysisMode === 'realtime'
@@ -329,33 +357,7 @@ const Meeting = () => {
     meetingId: room?.id,
     localStream,
     send,
-    onResult: setLatestEmotion,
   });
-
-  useEffect(() => {
-    const recordingId = recording?.id;
-    const status = recordingStatus?.status || recording?.status;
-    if (!recordingId || !['pending', 'processing'].includes(status)) return undefined;
-    let active = true;
-
-    const poll = async () => {
-      try {
-        const nextStatus = await getRecordingStatus(recordingId);
-        if (active) {
-          setRecordingStatus(nextStatus);
-          setRecordingError('');
-        }
-      } catch (error) {
-        if (active) setRecordingError(getApiErrorMessage(error, 'Không thể tải trạng thái phân tích.'));
-      }
-    };
-
-    const timer = window.setInterval(poll, 2000);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [recording?.id, recording?.status, recordingStatus?.status]);
 
   useEffect(() => {
     if (!room?.id) return undefined;
@@ -446,7 +448,71 @@ const Meeting = () => {
     setDialogVisible(true);
   };
 
+  const handlePresentMaterial = async (material) => {
+    if (!isTeacher || !material?.id) return;
+    setPresentationBusyId(material.id);
+    const loaded = await loadPresentedMaterial(material.id, 1);
+    if (loaded) {
+      const sent = send({
+        type: 'document.present',
+        payload: { material_id: material.id, page: 1 },
+      });
+      if (sent) {
+        setDialogVisible(false);
+      } else {
+        clearLocalPresentation();
+        setRoomError('Chưa thể trình chiếu vì kết nối phòng đang gián đoạn.');
+      }
+    }
+    setPresentationBusyId('');
+  };
+
+  const handleClosePresentation = () => {
+    if (isTeacher) {
+      if (presentedMaterial?.id) send({ type: 'document.stop', payload: {} });
+      activePresentationIdRef.current = null;
+    } else {
+      const materialId = activePresentationIdRef.current || presentedMaterial?.id;
+      if (materialId) hiddenPresentationRef.current = { meetingId: room?.id, materialId };
+    }
+    clearLocalPresentation();
+  };
+
+  const handleRetryRecordingUpload = async () => {
+    const uploaded = await retryRecordingUpload();
+    if (uploaded) setRoomError('');
+  };
+
+  const handleCloseRoom = async () => {
+    if (!isTeacher || !room || !window.confirm('Đóng phòng sẽ kết thúc buổi học cho tất cả người tham gia. Bạn có chắc không?')) return;
+    try {
+      setClosing(true);
+      hasLeftRoomRef.current = true;
+      if (hasRecordingToFinalize()) {
+        await handleStopRecord({ finalizeForClose: true });
+      }
+      const meetingId = room.id;
+      await closeRoom(meetingId);
+      close();
+      navigate(
+        isAfterSession ? `/report?meetingId=${encodeURIComponent(meetingId)}` : '/',
+        { replace: true },
+      );
+    } catch (error) {
+      hasLeftRoomRef.current = false;
+      setRoomError(getApiErrorMessage(error, 'Không thể đóng phòng.'));
+    } finally {
+      setClosing(false);
+    }
+  };
+
+  const leaveClosesRoom = isTeacher && hasRecordingToFinalize();
+
   const handleLeave = async () => {
+    if (leaveClosesRoom) {
+      await handleCloseRoom();
+      return;
+    }
     if (!room || !window.confirm('Bạn có muốn rời khỏi phòng học không?')) return;
     try {
       setLeaving(true);
@@ -462,84 +528,49 @@ const Meeting = () => {
     }
   };
 
-  const handleCloseRoom = async () => {
-    if (!isTeacher || !room || !window.confirm('Đóng phòng sẽ kết thúc buổi học cho tất cả người tham gia. Bạn có chắc không?')) return;
-    try {
-      setClosing(true);
-      hasLeftRoomRef.current = true;
-      if (isRecording) await handleStopRecord();
-      await closeRoom(room.id);
-      close();
-      navigate('/', { replace: true });
-    } catch (error) {
-      hasLeftRoomRef.current = false;
-      setRoomError(getApiErrorMessage(error, 'Không thể đóng phòng.'));
-    } finally {
-      setClosing(false);
-    }
-  };
-
-  const handleAnalyzeRecording = async () => {
-    if (!recording?.id) return;
-    try {
-      setRecordingBusy(true);
-      setRecordingError('');
-      const nextStatus = await requestRecordingAnalysis(recording.id);
-      setRecordingStatus(nextStatus);
-    } catch (error) {
-      setRecordingError(getApiErrorMessage(error, 'Không thể yêu cầu phân tích bản ghi.'));
-    } finally {
-      setRecordingBusy(false);
-    }
-  };
-
-  const handlePlaybackRecording = async () => {
-    if (!recording?.id) return;
-    try {
-      setRecordingError('');
-      const playback = await getRecordingPlayback(recording.id);
-      if (!playback?.url) throw new Error('Backend không trả về liên kết bản ghi.');
-      window.open(playback.url, '_blank', 'noopener,noreferrer');
-    } catch (error) {
-      setRecordingError(getApiErrorMessage(error, 'Không thể mở bản ghi.'));
-    }
-  };
-
   const participants = [
-    ...remoteParticipants,
+    ...remoteParticipants.map((participant) => {
+      const knownParticipant = participantDirectory.get(String(participant.id));
+      const participantName = knownParticipant?.fullName
+        || knownParticipant?.full_name
+        || knownParticipant?.name
+        || participant.name
+        || 'Người tham gia';
+      return {
+        ...participant,
+        name: participantName,
+        initials: participantName[0]?.toUpperCase() || participant.initials || 'U',
+        role: participant.role || knownParticipant?.role,
+        emotion: isTeacher && (participant.role || knownParticipant?.role) === 'student'
+          ? emotionsByStudentId[participant.id] || participant.emotion || null
+          : null,
+      };
+    }),
     {
       id: user?.id || 'local-user',
       name: user?.full_name || user?.username || 'Bạn',
+      role: user?.role,
       initials: (user?.full_name || user?.username)?.[0]?.toUpperCase() || 'B',
       isLocal: true,
+      emotion: null,
       stream: localStream,
       cameraOn: mediaState.camera,
     },
   ];
-
   if (roomLoading && !room) {
-    return (
-      <main className="flex min-h-screen items-center justify-center bg-surface font-body p-6 text-center">
-        <div className="bg-surface-container-lowest border-[3px] border-pure-black p-8 shadow-[8px_8px_0px_#000000]">
-          <span className="material-symbols-outlined text-[48px] text-bright-yellow animate-spin">
-            progress_activity
-          </span>
-          <p className="mt-4 font-headline font-bold text-headline-sm">Đang tải phòng học...</p>
-        </div>
-      </main>
-    );
+    return <LoadingPage message="Đang tải phòng học..." />;
   }
 
   if (activeRoomError && !room) {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-surface font-body p-6 text-center">
+      <main className={`${isTeacher ? 'role-theme-teacher' : 'role-theme-student'} flex min-h-screen items-center justify-center bg-surface font-body p-6 text-center`}>
         <div className="bg-surface-container-lowest border-[3px] border-pure-black p-8 shadow-[8px_8px_0px_#000000] max-w-md">
           <span className="material-symbols-outlined text-[48px] text-tertiary">error</span>
           <p className="mt-4 font-headline font-bold text-headline-sm">{activeRoomError}</p>
           <button
             type="button"
             onClick={() => navigate('/')}
-            className="mt-6 px-6 py-2.5 bg-bright-yellow font-bold border-[2px] border-pure-black shadow-[3px_3px_0px_#000000]"
+            className="mt-6 px-6 py-2.5 bg-role-accent text-role-contrast font-bold border-[2px] border-pure-black shadow-[3px_3px_0px_#000000]"
           >
             Về trang chủ
           </button>
@@ -549,11 +580,11 @@ const Meeting = () => {
   }
 
   return (
-    <main className="relative flex h-screen w-full flex-col overflow-hidden bg-surface font-body text-on-surface">
+    <main className={`${isTeacher ? 'role-theme-teacher' : 'role-theme-student'} relative flex h-screen w-full flex-col overflow-hidden bg-surface font-body text-on-surface`}>
       {/* Top Header Control Bar */}
       <header className="w-full bg-off-white border-b-[3px] border-pure-black px-4 sm:px-gutter py-2.5 sm:py-3 flex items-center justify-between shadow-[4px_4px_0px_#000000] shrink-0 z-20">
         <div className="flex items-center gap-2 sm:gap-space-md">
-          <div className="bg-primary-container border-[2px] sm:border-[3px] border-pure-black px-2.5 sm:px-space-md py-1 font-headline font-bold text-label-md text-on-primary-container shadow-[2px_2px_0px_#000000] flex items-center gap-1 sm:gap-space-xs">
+          <div className="bg-role-accent text-role-contrast border-[2px] sm:border-[3px] border-pure-black px-2.5 sm:px-space-md py-1 font-headline font-bold text-label-md shadow-[2px_2px_0px_#000000] flex items-center gap-1 sm:gap-space-xs">
             <span className="material-symbols-outlined text-[18px]">vpn_key</span>
             #{room?.code || roomId}
             {room?.name && <span className="hidden xl:inline font-mono font-normal">| {room.name}</span>}
@@ -561,22 +592,22 @@ const Meeting = () => {
 
           <div className="hidden sm:flex items-center gap-1.5 bg-surface-container border-[2px] border-pure-black px-3 py-1 font-mono text-label-md text-on-surface shadow-[2px_2px_0px_#000000]">
             <span className="material-symbols-outlined text-[18px]">timer</span>
-            <span>{formatTimer(sessionSeconds)}</span>
+            <MeetingTimer key={room?.id || roomId} createdAt={room?.createdAt} />
           </div>
 
           {/* REC Blinking indicator if recording */}
           {isRecording && (
             <div className="flex items-center gap-1.5 bg-vivid-red text-white border-[2px] border-pure-black px-3 py-1 font-mono text-label-md font-bold shadow-[2px_2px_0px_#000000] animate-pulse">
               <span className="w-2.5 h-2.5 rounded-full bg-white animate-ping" />
-              <span>REC {formatTimer(recordingSeconds)}</span>
+              <span>REC {formatMeetingDuration(recordingSeconds)}</span>
             </div>
           )}
 
           {/* Analysis mode badge */}
-          <div className="hidden md:flex items-center gap-2 bg-bright-yellow border-[2px] border-pure-black px-3 py-1 font-headline text-label-md text-pure-black shadow-[2px_2px_0px_#000000]">
+          <div className="hidden md:flex items-center gap-2 bg-role-accent text-role-contrast border-[2px] border-pure-black px-3 py-1 font-headline text-label-md shadow-[2px_2px_0px_#000000]">
             <span className="w-2.5 h-2.5 rounded-full bg-emerald-600 animate-pulse" />
             <span>
-              {room?.analysisMode === 'batch'
+              {isAfterSession
                 ? 'Chế độ: AI đánh giá sau'
                 : 'AI Cảm xúc: Realtime'}
             </span>
@@ -605,94 +636,111 @@ const Meeting = () => {
 
       {/* Main Workspace Area */}
       <div className="relative flex-1 flex flex-col min-h-0 overflow-hidden">
-        {/* If Teacher: Show live class stats summary row */}
+        {/* Teacher student count */}
         {isTeacher && (
-          <div className={`bg-surface-container-low border-b-[2px] border-pure-black px-4 py-2 shrink-0 grid gap-2 text-label-sm ${
-            emotionPanelEnabled ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-1'
-          }`}>
+          <div className="bg-surface-container-low border-b-[2px] border-pure-black px-4 py-2 shrink-0 grid grid-cols-1 gap-2 text-label-sm">
             <div className="flex items-center justify-between p-2 bg-surface-container-lowest border border-pure-black">
               <span className="text-on-surface-variant font-mono">Học sinh:</span>
               <span className="font-bold text-secondary">
                 {remoteParticipants.filter((participant) => participant.role === 'student').length} bạn
               </span>
             </div>
-            {emotionPanelEnabled && (
-              <>
-                <div className="flex items-center justify-between p-2 bg-surface-container-lowest border border-pure-black">
-                  <span className="text-on-surface-variant font-mono">AI hiện tại:</span>
-                  <span className="font-bold text-emerald-600">
-                    {latestEmotion ? getEmotionMeta(latestEmotion.emotion).label : 'Chưa có mẫu'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between p-2 bg-surface-container-lowest border border-pure-black">
-                  <span className="text-on-surface-variant font-mono">Tin cậy:</span>
-                  <span className="font-bold text-tertiary">
-                    {latestEmotion ? `${percentOf(latestEmotion.confidence).toFixed(0)}%` : '--'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between p-2 bg-surface-container-lowest border border-pure-black">
-                  <span className="text-on-surface-variant font-mono">AI Realtime:</span>
-                  <span className="font-bold text-royal-blue uppercase">{connectionStatus}</span>
-                </div>
-              </>
-            )}
           </div>
         )}
 
-        {/* Video Stage Area */}
-        <section
-          className={`relative flex min-h-0 flex-1 overflow-y-auto p-3 sm:p-5 transition-[padding] duration-300 ${
-            dialogVisible ? 'lg:pr-[390px]' : ''
-          }`}
-        >
-          {/* Toast Notification Banner */}
-          {toastMessage && (
-            <div className="absolute top-4 left-1/2 -translate-x-1/2 z-40 border-[3px] border-pure-black bg-bright-yellow text-pure-black px-5 py-2.5 font-bold shadow-[4px_4px_0px_#000000] flex items-center gap-2 text-body-md animate-bounce">
-              <span className="material-symbols-outlined text-[24px]">verified</span>
-              <span>{toastMessage}</span>
-            </div>
-          )}
+        {/* Video stage and side panel share the same height. */}
+        <div className="relative flex min-h-0 flex-1 overflow-hidden">
+          <section
+            className={`relative flex min-h-0 flex-1 p-3 sm:p-5 transition-[padding] duration-[320ms] ease-out ${
+              presentationActive ? 'overflow-hidden' : 'overflow-y-auto'
+            } ${
+              dialogVisible ? 'lg:pr-[390px]' : ''
+            }`}
+          >
+            {/* Toast Notification Banner */}
+            {toastMessage && (
+              <div className="absolute top-4 left-1/2 -translate-x-1/2 z-40 border-[3px] border-pure-black bg-role-accent text-role-contrast px-5 py-2.5 font-bold shadow-[4px_4px_0px_#000000] flex items-center gap-2 text-body-md animate-bounce">
+                <span className="material-symbols-outlined text-[24px]">verified</span>
+                <span>{toastMessage}</span>
+              </div>
+            )}
 
-          <CameraGrid
+            <div className={`flex min-h-0 min-w-0 w-full flex-1 gap-4 ${presentationActive ? 'flex-col lg:flex-row' : ''}`}>
+              <div className={presentationActive
+                ? 'flex min-h-0 min-w-0 max-h-[35%] shrink-0 flex-col lg:max-h-full lg:w-[280px] xl:w-[320px]'
+                : 'h-full min-h-0 min-w-0 w-full'}
+              >
+                {presentationActive && (
+                  <div className="mb-2 flex shrink-0 items-center justify-between border-[2px] border-pure-black bg-role-soft px-3 py-2 font-bold shadow-[2px_2px_0px_#000000]">
+                    <span className="flex items-center gap-1.5">
+                      <span className="material-symbols-outlined text-[19px]">groups</span>
+                      Camera trong phòng
+                    </span>
+                    <span className="font-mono text-xs">{participants.length}</span>
+                  </div>
+                )}
+                <div className={presentationActive ? 'min-h-0 flex-1 overflow-y-auto pr-1' : 'h-full min-h-0'}>
+                  <CameraGrid
+                    participants={participants}
+                    speakerOn={mediaState.speaker}
+                    speakerDeviceId={speakerDeviceId}
+                    showEmotion={emotionViewEnabled}
+                    compact={presentationActive}
+                  />
+                </div>
+              </div>
+
+              <MaterialViewer
+                material={presentedMaterial}
+                page={presentationPage}
+                isTeacher={isTeacher}
+                loading={presentationLoading}
+                error={presentationError}
+                onClose={handleClosePresentation}
+              />
+            </div>
+
+            {mediaLoading && (
+              <div className="absolute left-1/2 top-4 -translate-x-1/2 z-20 border-[2px] border-pure-black bg-role-accent text-role-contrast px-4 py-1.5 text-label-sm font-bold shadow-[3px_3px_0px_#000000]">
+                Đang chuẩn bị camera và micro...
+              </div>
+            )}
+
+            {(mediaError || activeRoomError) && !mediaLoading && (
+              <div className="absolute bottom-5 left-1/2 max-w-[calc(100%-32px)] -translate-x-1/2 z-20 border-[3px] border-pure-black bg-tertiary-container px-4 py-2 text-center text-body-sm font-bold text-on-tertiary-container shadow-[4px_4px_0px_#000000]">
+                {mediaError || activeRoomError}
+              </div>
+            )}
+          </section>
+
+          {/* Dialog Panel (Chat / Emotion / Settings) */}
+          <MeetingDialog
+            activePanel={dialogPanel}
+            isVisible={dialogVisible}
+            connectionStatus={connectionStatus}
+            userRole={user?.role}
+            meetingId={room?.id}
             participants={participants}
-            speakerOn={mediaState.speaker}
-            speakerDeviceId={speakerDeviceId}
+            recordings={recordings}
+            recordingStatuses={recordingStatuses}
+            recordingParticipants={[...(room?.participants || []), ...participants]}
+            recordingBusy={recordingBusy}
+            recordingError={recordingError}
+            recordingNeedsUpload={recordingNeedsUpload && !isRecording}
+            emotionPanelEnabled={emotionViewEnabled}
+            presentingMaterialId={presentedMaterial?.id}
+            presentationBusyId={presentationBusyId}
+            onPresentMaterial={handlePresentMaterial}
+            onAnalyzeRecording={handleAnalyzeRecording}
+            onPlaybackRecording={handlePlaybackRecording}
+            onRetryRecordingUpload={handleRetryRecordingUpload}
+            onDownloadPendingRecording={handleDownloadPendingRecording}
+            onClose={() => setDialogVisible(false)}
+            onAnimationEnd={() => {
+              if (!dialogVisible) setDialogPanel(null);
+            }}
           />
-
-          {mediaLoading && (
-            <div className="absolute left-1/2 top-4 -translate-x-1/2 z-20 border-[2px] border-pure-black bg-bright-yellow px-4 py-1.5 text-label-sm font-bold text-pure-black shadow-[3px_3px_0px_#000000]">
-              Đang chuẩn bị camera và micro...
-            </div>
-          )}
-
-          {(mediaError || activeRoomError) && !mediaLoading && (
-            <div className="absolute bottom-5 left-1/2 max-w-[calc(100%-32px)] -translate-x-1/2 z-20 border-[3px] border-pure-black bg-tertiary-container px-4 py-2 text-center text-body-sm font-bold text-on-tertiary-container shadow-[4px_4px_0px_#000000]">
-              {mediaError || activeRoomError}
-            </div>
-          )}
-        </section>
-
-        {/* Dialog Panel (Chat / Emotion / Settings) */}
-        <MeetingDialog
-          activePanel={dialogPanel}
-          isVisible={dialogVisible}
-          connectionStatus={connectionStatus}
-          userRole={user?.role}
-          meetingId={room?.id}
-          latestEmotion={latestEmotion}
-          monitoringStatus={monitoringStatus}
-          recording={recording}
-          recordingStatus={recordingStatus}
-          recordingBusy={recordingBusy}
-          recordingError={recordingError}
-          emotionPanelEnabled={emotionPanelEnabled}
-          onAnalyzeRecording={handleAnalyzeRecording}
-          onPlaybackRecording={handlePlaybackRecording}
-          onClose={() => setDialogVisible(false)}
-          onAnimationEnd={() => {
-            if (!dialogVisible) setDialogPanel(null);
-          }}
-        />
+        </div>
       </div>
 
       {/* Bottom Meeting Control Bar */}
@@ -703,12 +751,15 @@ const Meeting = () => {
         onDialogToggle={toggleDialog}
         onLeave={handleLeave}
         leaving={leaving}
+        hideLeave={leaveClosesRoom}
         isTeacher={isTeacher}
         isRecording={isRecording}
+        recordingLocked={isAfterSession && recordingStarted}
+        recordingNeedsUpload={recordingNeedsUpload}
         recordingBusy={recordingBusy}
-        recordingForAnalysis={room?.analysisMode === 'batch'}
-        emotionPanelEnabled={emotionPanelEnabled}
-        onRecordToggle={isRecording ? handleStopRecord : handleStartRecord}
+        recordingForAnalysis={isAfterSession}
+        emotionPanelEnabled={emotionViewEnabled}
+        onRecordToggle={isRecording ? () => handleStopRecord() : handleStartRecord}
       />
     </main>
   );
